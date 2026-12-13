@@ -1,0 +1,150 @@
+name: greycard
+version: "0.0.0"
+adopt-info: greycard
+title: greycard
+summary: A raw editor that gets the light right
+description: |
+  greycard is a RAW photo editor built for accurate color reproduction and
+  non-destructive processing. It develops on the GPU, through Vulkan, and
+  offers learned denoising, subject and object masks, and fill, with models
+  downloaded the first time they are used.
+license: GPL-3.0-or-later
+grade: stable
+confinement: strict
+base: core26
+compression: lzo
+
+source-code: "https://github.com/jessolmstead/greycard"
+website: "https://greycard.org"
+issues: "https://github.com/jessolmstead/greycard/issues"
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  greycard:
+    command: bin/greycard-ui
+    desktop: usr/share/applications/greycard.desktop
+    # The file chooser is the xdg-desktop-portal, over D-Bus, through the
+    # desktop plug the gnome extension adds
+    extensions: [gnome]
+    plugs: &greycard-plugs
+      - opengl
+      - home
+      - removable-media
+      # the update check, and the model and lens database downloads
+      - network
+      - network-status
+    common-id: greycard
+  cli:
+    command: bin/greycard
+    extensions: [gnome]
+    plugs: *greycard-plugs
+
+layout:
+  # greycard-lens reads lensfun's database from its fixed system paths only.
+  # This one is the snap's; `greycard.cli lenses --fetch` keeps a newer one in
+  # the snap's own cache, which is read first.
+  /usr/share/lensfun:
+    symlink: $SNAP/usr/share/lensfun
+
+parts:
+  greycard:
+    plugin: rust
+    source: https://github.com/jessolmstead/greycard.git
+    rust-channel: stable
+    rust-path:
+      - crates/greycard-ui
+      - crates/greycard-cli
+    build-environment:
+      # cargo install builds each path in a throwaway target directory of its own;
+      # sharing one builds the workspace once, and leaves target/release where
+      # scripts/ort-dylib.sh puts ONNX Runtime.
+      - CARGO_TARGET_DIR: ${CRAFT_PART_BUILD}/target
+      - CARGO_NET_RETRY: "10"
+    build-packages:
+      - curl
+      - g++
+      - git
+      - pkg-config
+      - liblcms2-dev
+      - libfontconfig1-dev
+      - libwayland-dev
+      - libxkbcommon-dev
+    stage-packages:
+      - liblcms2-2
+      # the viewport is wgpu over Vulkan; the drivers come from the gnome
+      # extension's GPU content snap
+      - libvulkan1
+      - liblensfun-data-v1
+    # The full history is large enough that GitHub drops the clone part way
+    # through; git describe has no tags to go on, so the version is the
+    # workspace's plus the commit.
+    source-depth: 1
+    override-pull: |
+      craftctl default
+      version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+      craftctl set version="${version}+git$(git rev-parse --short HEAD)"
+    override-build: |
+      # rawler is pinned to a commit of a dnglab fork. cargo fetches that repo's
+      # whole history, which GitHub keeps cutting off part way; a shallow fetch of
+      # the one commit into cargo's git cache gets through, and cargo, finding the
+      # locked commit already there, checks it out without fetching. The cache
+      # directory is cargo's name for that URL; should cargo ever name it
+      # otherwise, this is skipped over and cargo fetches as it always would.
+      rev=$(sed -n 's|^source = "git+https://github.com/jessolmstead/dnglab?rev=[0-9a-f]*#\([0-9a-f]*\)"|\1|p' Cargo.lock | head -n1)
+      db="${CARGO_HOME:-$HOME/.cargo}/git/db/dnglab-68761271db3cf1b9"
+      if [ -n "$rev" ] && ! git -C "$db" cat-file -e "$rev^{commit}" 2>/dev/null; then
+        rm -rf "$db"
+        git init -q --bare "$db"
+        git -C "$db" fetch -q --depth 1 https://github.com/jessolmstead/dnglab "+$rev:refs/commit/$rev"
+      fi
+      craftctl default
+      # The binaries load ONNX Runtime, and it Dawn, from beside themselves the
+      # first time a model is wanted; without them the AI features are off.
+      # This links libonnxruntime.so out of the static build ort's authors
+      # publish (CPU only on arm64, with no Dawn).
+      #
+      # Its own fetch of that archive gives up after ten minutes, whole, which a
+      # slow link to pyke's CDN does not make; it fetches nothing when the archive
+      # is already where it keeps it with the published hash, so curl puts it
+      # there first, resuming as often as the connection drops. The URL and hash
+      # are read from the tool's own table, so they follow upstream.
+      case "${CRAFT_ARCH_BUILD_FOR}" in
+        amd64) arch=x86_64 ;;
+        arm64) arch=aarch64 ;;
+      esac
+      read -r url sha < <(awk -v a="$arch" '
+        index($0, "target_os = \"linux\", target_arch = \"" a "\"))]") {f=1}
+        f && /url:/ {gsub(/.*url: "|",.*/, ""); u=$0}
+        f && /sha256:/ {gsub(/.*sha256: "|",.*/, ""); print u, $0; exit}
+      ' crates/ort-dylib/src/main.rs)
+      archive="${CARGO_TARGET_DIR}/ort-dylib/${sha:0:16}/archive.tar.lzma2"
+      mkdir -p "$(dirname "$archive")"
+      for attempt in $(seq 1 30); do
+        echo "$sha  $archive" | sha256sum -c --status 2>/dev/null && break
+        curl -fsSL --connect-timeout 30 -C - -o "$archive" "$url" || sleep 5
+      done
+      if ! echo "$sha  $archive" | sha256sum -c --status 2>/dev/null; then
+        echo "$url does not match its published hash" >&2
+        rm -f "$archive"
+        exit 1
+      fi
+      ./scripts/ort-dylib.sh release
+      for lib in libonnxruntime.so libwebgpu_dawn.so; do
+        if [ -e "target/release/$lib" ]; then
+          cp -L "target/release/$lib" "${CRAFT_PART_INSTALL}/bin/"
+        fi
+      done
+      install -Dm644 assets/greycard.desktop \
+        "${CRAFT_PART_INSTALL}/usr/share/applications/greycard.desktop"
+      sed -i 's|^Icon=.*|Icon=${SNAP}/usr/share/icons/hicolor/scalable/apps/greycard.svg|' \
+        "${CRAFT_PART_INSTALL}/usr/share/applications/greycard.desktop"
+      install -Dm644 assets/icon/greycard.svg \
+        "${CRAFT_PART_INSTALL}/usr/share/icons/hicolor/scalable/apps/greycard.svg"
+      install -Dm644 packaging/linux/greycard.xml \
+        "${CRAFT_PART_INSTALL}/usr/share/mime/packages/greycard.xml"
+    stage:
+      - -usr/share/doc
+      - -usr/share/man
